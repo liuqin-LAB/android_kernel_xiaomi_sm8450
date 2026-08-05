@@ -1,9 +1,10 @@
 config FINGERPRINT_FPC_1540
-	tristate "Finger print card fpc"
+	tristate "FPC1540/FPC1552 fingerprint platform resources"
 	default m
 	depends on MODULES
 	help
-	  Say Y here to enable support for retrieving self-test reports.
+	  Control the power, reset and interrupt resources of FPC1540 and
+	  FPC1552 sensors. Fingerprint communication is handled by the TEE.
 	  If unsure, say N.
 	  To compile this driver as a module, choose M here.
 
