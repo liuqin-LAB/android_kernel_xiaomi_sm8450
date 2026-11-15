@@ -177,8 +177,8 @@ static int battery_chg_fw_write(struct battery_chg_dev *bcdev, void *data,
 	return rc;
 }
 
-int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
-				int len)
+static int battery_chg_xfer(struct battery_chg_dev *bcdev, void *data, int len,
+			    bool allow_cached)
 {
 	int rc;
 
@@ -191,12 +191,12 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	if (atomic_read(&bcdev->state) == PMIC_GLINK_STATE_DOWN) {
 		pr_debug("glink state is down\n");
 		up_read(&bcdev->state_sem);
-		return 0;
+		return allow_cached ? 0 : -ENOTCONN;
 	}
 
 	if (bcdev->debug_battery_detected && bcdev->block_tx) {
 		up_read(&bcdev->state_sem);
-		return 0;
+		return allow_cached ? 0 : -EAGAIN;
 	}
 
 	mutex_lock(&bcdev->rw_lock);
@@ -233,42 +233,61 @@ int battery_chg_write(struct battery_chg_dev *bcdev, void *data,
 	return rc;
 }
 
-int write_property_id(struct battery_chg_dev *bcdev,
-			struct psy_state *pst, u32 prop_id, u32 val)
+int battery_chg_write(struct battery_chg_dev *bcdev, void *data, int len)
 {
-	struct battery_charger_req_msg req_msg = { { 0 } };
-
-	req_msg.property_id = prop_id;
-	req_msg.battery_id = 0;
-	req_msg.value = val;
-	req_msg.hdr.owner = MSG_OWNER_BC;
-	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
-	req_msg.hdr.opcode = pst->opcode_set;
-
-	if (pst->psy)
-		pr_debug("psy: %s prop_id: %u val: %u\n", pst->psy->desc->name,
-			req_msg.property_id, val);
-
-	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
+	return battery_chg_xfer(bcdev, data, len, true);
 }
 
-int read_property_id(struct battery_chg_dev *bcdev,
-			struct psy_state *pst, u32 prop_id)
+/* Cached zeros would report a docked pen or acknowledge an unsent mode change. */
+static bool xm_property_needs_live_link(u32 prop_id)
 {
-	struct battery_charger_req_msg req_msg = { { 0 } };
+	switch (prop_id) {
+	case XM_PROP_PEN_MACL:
+	case XM_PROP_PEN_MACH:
+	case XM_PROP_PEN_SOC:
+	case XM_PROP_PEN_HALL3:
+	case XM_PROP_PEN_HALL4:
+	case XM_PROP_REVERSE_CHG_MODE:
+	case XM_PROP_REVERSE_CHG_STATE:
+		return true;
+	default:
+		return false;
+	}
+}
 
-	req_msg.property_id = prop_id;
-	req_msg.battery_id = 0;
-	req_msg.value = 0;
-	req_msg.hdr.owner = MSG_OWNER_BC;
-	req_msg.hdr.type = MSG_TYPE_REQ_RESP;
-	req_msg.hdr.opcode = pst->opcode_get;
+static int battery_chg_property_xfer(struct battery_chg_dev *bcdev,
+				     struct psy_state *pst, u32 opcode,
+				     u32 prop_id, u32 val)
+{
+	struct battery_charger_req_msg req_msg = {
+		.hdr.owner = MSG_OWNER_BC,
+		.hdr.type = MSG_TYPE_REQ_RESP,
+		.hdr.opcode = opcode,
+		.property_id = prop_id,
+		.value = val,
+	};
+	bool allow_cached = pst != &bcdev->psy_list[PSY_TYPE_XM] ||
+			    !xm_property_needs_live_link(prop_id);
+
+	if (prop_id >= pst->prop_count)
+		return -EOPNOTSUPP;
 
 	if (pst->psy)
-		pr_debug("psy: %s prop_id: %u\n", pst->psy->desc->name,
-			req_msg.property_id);
+		pr_debug("psy: %s opcode: %u prop_id: %u val: %u\n",
+			 pst->psy->desc->name, opcode, prop_id, val);
 
-	return battery_chg_write(bcdev, &req_msg, sizeof(req_msg));
+	return battery_chg_xfer(bcdev, &req_msg, sizeof(req_msg), allow_cached);
+}
+
+int write_property_id(struct battery_chg_dev *bcdev,
+		      struct psy_state *pst, u32 prop_id, u32 val)
+{
+	return battery_chg_property_xfer(bcdev, pst, pst->opcode_set, prop_id, val);
+}
+
+int read_property_id(struct battery_chg_dev *bcdev, struct psy_state *pst, u32 prop_id)
+{
+	return battery_chg_property_xfer(bcdev, pst, pst->opcode_get, prop_id, 0);
 }
 
 int get_property_id(struct psy_state *pst,
@@ -338,12 +357,15 @@ static void battery_chg_state_cb(void *priv, enum pmic_glink_state state)
 		return;
 	}
 	atomic_set(&bcdev->state, state);
-	up_write(&bcdev->state_sem);
-
+	if (state == PMIC_GLINK_STATE_DOWN && bcdev->reverse_chg_active) {
+		__pm_relax(bcdev->reverse_chg_ws);
+		WRITE_ONCE(bcdev->reverse_chg_active, false);
+	}
 	if (state == PMIC_GLINK_STATE_UP)
 		schedule_work(&bcdev->subsys_up_work);
 	else if (state == PMIC_GLINK_STATE_DOWN)
 		bcdev->notify_en = false;
+	up_write(&bcdev->state_sem);
 }
 
 /**
@@ -829,28 +851,21 @@ static void battery_chg_check_status_work(struct work_struct *work)
 
 static void pen_charge_notifier_work(struct work_struct *work)
 {
-	int rc;
-	int pen_charge_connect;
-	static int pen_charge_connect_last_time  = -1;
 	struct battery_chg_dev *bcdev = container_of(work, struct battery_chg_dev, pen_notifier_work);
 	struct psy_state *pst = &bcdev->psy_list[PSY_TYPE_XM];
+	bool hall3, connected;
 
-	rc = read_property_id(bcdev, pst, XM_PROP_PEN_HALL3);
-	if (rc < 0) {
+	if (read_property_id(bcdev, pst, XM_PROP_PEN_HALL3) < 0)
 		return;
-	}
-
-	rc = read_property_id(bcdev, pst, XM_PROP_PEN_HALL4);
-	if (rc < 0) {
+	hall3 = pst->prop[XM_PROP_PEN_HALL3];
+	if (read_property_id(bcdev, pst, XM_PROP_PEN_HALL4) < 0)
 		return;
-	}
+	connected = !(hall3 && pst->prop[XM_PROP_PEN_HALL4]);
 
-	pen_charge_connect = !(!!pst->prop[XM_PROP_PEN_HALL3] & !!pst->prop[XM_PROP_PEN_HALL4]);
-
-	if(pen_charge_connect_last_time != pen_charge_connect) {
-		atomic_notifier_call_chain(&pen_charge_state_notifier, pen_charge_connect, NULL);
+	if (bcdev->pen_charge_connected != connected) {
+		bcdev->pen_charge_connected = connected;
+		atomic_notifier_call_chain(&pen_charge_state_notifier, connected, NULL);
 	}
-	pen_charge_connect_last_time = pen_charge_connect;
 }
 
 int pen_charge_state_notifier_register_client(struct notifier_block *nb)
@@ -898,6 +913,42 @@ int current_battery_level_notifier_unregister_client(struct notifier_block *nb)
 }
 EXPORT_SYMBOL(current_battery_level_notifier_unregister_client);
 
+static void battery_chg_supply_changed(struct battery_chg_dev *bcdev,
+				       struct psy_state *pst)
+{
+	if (!pst || !pst->psy)
+		return;
+
+	power_supply_changed(pst->psy);
+	/* Give charger-mode userspace time to handle unplug events. */
+	if (!READ_ONCE(bcdev->reverse_chg_active))
+		pm_wakeup_dev_event(bcdev->dev, 50, true);
+}
+
+/* Queue only while the supplies and the class are registered. */
+static void battery_chg_queue_xm_work_locked(struct battery_chg_dev *bcdev,
+					    bool notify_battery)
+{
+	lockdep_assert_held(&bcdev->state_sem);
+
+	if (bcdev->initialized && bcdev->xm_events_ready &&
+	    atomic_read(&bcdev->state) == PMIC_GLINK_STATE_UP) {
+		schedule_delayed_work(&bcdev->xm_prop_change_work, 0);
+		if (bcdev->side_pen_charging) {
+			schedule_work(&bcdev->pen_notifier_work);
+			if (notify_battery)
+				battery_chg_supply_changed(bcdev, &bcdev->psy_list[PSY_TYPE_BATTERY]);
+		}
+	}
+}
+
+static void battery_chg_queue_xm_work(struct battery_chg_dev *bcdev)
+{
+	down_read(&bcdev->state_sem);
+	battery_chg_queue_xm_work_locked(bcdev, false);
+	up_read(&bcdev->state_sem);
+}
+
 static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 				size_t len)
 {
@@ -936,26 +987,13 @@ static void handle_notification(struct battery_chg_dev *bcdev, void *data,
 		pst = &bcdev->psy_list[PSY_TYPE_WLS];
 		break;
 	case BC_XM_STATUS_GET:
-		schedule_delayed_work(&bcdev->xm_prop_change_work, 0);
-		schedule_work(&bcdev->pen_notifier_work);
-		break;
+		battery_chg_queue_xm_work_locked(bcdev, true);
+		return;
 	default:
 		break;
 	}
 
-	if (pst && pst->psy) {
-		/*
-		 * For charger mode, keep the device awake at least for 50 ms
-		 * so that device won't enter suspend when a non-SDP charger
-		 * is removed. This would allow the userspace process like
-		 * "charger" to be able to read power supply uevents to take
-		 * appropriate actions (e.g. shutting down when the charger is
-		 * unplugged).
-		 */
-		power_supply_changed(pst->psy);
-		if (!bcdev->reverse_chg_flag)
-			pm_wakeup_dev_event(bcdev->dev, 50, true);
-	}
+	battery_chg_supply_changed(bcdev, pst);
 }
 
 static int battery_chg_callback(void *priv, void *data, size_t len)
@@ -1577,6 +1615,8 @@ static void battery_chg_subsys_up_work(struct work_struct *work)
 	int rc;
 
 	battery_chg_notify_enable(bcdev);
+	if (bcdev->side_pen_charging || bcdev->wireless_reverse_charging)
+		battery_chg_queue_xm_work(bcdev);
 
 	/*
 	 * Give some time after enabling notification so that USB adapter type
@@ -2258,13 +2298,22 @@ static const struct attribute_group battery_class_group = {
 	.attrs = battery_class_attrs,
 };
 
-extern const struct attribute_group xiaomi_battery_class_group;
+static void battery_chg_init_class(struct battery_chg_dev *bcdev)
+{
+	int i = 0;
 
-static const struct attribute_group *battery_class_groups[] = {
-	&battery_class_group,
-	&xiaomi_battery_class_group,
-	NULL,
-};
+	bcdev->class_groups[i++] = &battery_class_group;
+	bcdev->class_groups[i++] = &xiaomi_battery_class_group;
+#ifdef CONFIG_MI_WIRELESS
+	if (bcdev->wireless_reverse_charging)
+		bcdev->class_groups[i++] = &xiaomi_reverse_chg_group;
+	if (bcdev->side_pen_charging)
+		bcdev->class_groups[i++] = &xiaomi_pen_chg_group;
+#endif
+	bcdev->class_groups[i] = NULL;
+	bcdev->battery_class.name = "qcom-battery";
+	bcdev->battery_class.class_groups = bcdev->class_groups;
+}
 
 #ifdef CONFIG_DEBUG_FS
 static void battery_chg_add_debugfs(struct battery_chg_dev *bcdev)
@@ -2725,7 +2774,6 @@ static int charger_notifier_event(struct notifier_block *notifier,
 
 extern void generate_xm_charge_uvent(struct work_struct *work);
 extern void xm_charger_debug_info_print_work(struct work_struct *work);
-extern struct device_type dev_type_xiaomi_uevent;
 
 static int battery_chg_shutdown(struct notifier_block *nb, unsigned long code,
 		void *unused)
@@ -2747,6 +2795,11 @@ static int battery_chg_shutdown(struct notifier_block *nb, unsigned long code,
 	}
 
 	return NOTIFY_DONE;
+}
+
+static void battery_chg_unregister_reverse_ws(void *data)
+{
+	wakeup_source_unregister(data);
 }
 
 static int battery_chg_probe(struct platform_device *pdev)
@@ -2804,6 +2857,8 @@ static int battery_chg_probe(struct platform_device *pdev)
 		devm_kzalloc(&pdev->dev, MAX_STR_LEN, GFP_KERNEL);
 
 	mutex_init(&bcdev->rw_lock);
+	mutex_init(&bcdev->reverse_chg_lock);
+	bcdev->pen_charge_connected = -1;
 	init_rwsem(&bcdev->state_sem);
 	init_completion(&bcdev->ack);
 	init_completion(&bcdev->fw_buf_ack);
@@ -2820,6 +2875,22 @@ static int battery_chg_probe(struct platform_device *pdev)
 #endif
 	atomic_set(&bcdev->state, PMIC_GLINK_STATE_UP);
 	bcdev->dev = dev;
+#ifdef CONFIG_MI_WIRELESS
+	bcdev->wireless_reverse_charging =
+		of_property_read_bool(dev->of_node, "xiaomi,wireless-reverse-charging");
+	bcdev->side_pen_charging = IS_ENABLED(CONFIG_MI_PEN_WIRELESS) &&
+		of_property_read_bool(dev->of_node, "xiaomi,side-pen-charging");
+#endif
+	if (IS_ENABLED(CONFIG_PM_SLEEP) &&
+	    (bcdev->wireless_reverse_charging || bcdev->side_pen_charging)) {
+		bcdev->reverse_chg_ws = wakeup_source_register(dev, "qcom-battery-reverse");
+		if (!bcdev->reverse_chg_ws)
+			return -ENOMEM;
+		rc = devm_add_action_or_reset(dev, battery_chg_unregister_reverse_ws,
+					      bcdev->reverse_chg_ws);
+		if (rc)
+			return rc;
+	}
 
 	rc = battery_chg_register_panel_notifier(bcdev);
 	if (rc < 0)
@@ -2876,8 +2947,7 @@ static int battery_chg_probe(struct platform_device *pdev)
 	if (rc < 0)
 		goto error;
 
-	bcdev->battery_class.name = "qcom-battery";
-	bcdev->battery_class.class_groups = battery_class_groups;
+	battery_chg_init_class(bcdev);
 
 	rc = class_register(&bcdev->battery_class);
 	if (rc < 0) {
@@ -2887,9 +2957,9 @@ static int battery_chg_probe(struct platform_device *pdev)
 
 	bcdev->wls_fw_update_time_ms = WLS_FW_UPDATE_TIME_MS;
 	battery_chg_add_debugfs(bcdev);
+	device_init_wakeup(bcdev->dev, true);
 	bcdev->notify_en = false;
 	battery_chg_notify_enable(bcdev);
-	device_init_wakeup(bcdev->dev, true);
 	rc = register_extcon_conn_type(bcdev);
 	if (rc < 0)
 		dev_warn(dev, "Failed to register extcon rc=%d\n", rc);
@@ -2912,7 +2982,6 @@ static int battery_chg_probe(struct platform_device *pdev)
 	bcdev->battery_auth = false;
 	bcdev->slave_battery_auth = false;
 	bcdev->mtbf_current = 0;
-	dev->type = &dev_type_xiaomi_uevent;
 #if defined(CONFIG_OF) && defined(CONFIG_DRM_PANEL)
 	INIT_WORK(&bcdev->notify_blankstate_work, notify_blankstate_changed_work);
 	INIT_DELAYED_WORK(&bcdev->panel_notify_register_work, qti_battery_register_panel_notifier_work);
@@ -2932,6 +3001,11 @@ static int battery_chg_probe(struct platform_device *pdev)
 	charger_reg_notifier(&bcdev->chg_nb);
 #endif /* !CONFIG_MI_CHARGER_M81 */
 
+	down_write(&bcdev->state_sem);
+	bcdev->xm_events_ready = true;
+	up_write(&bcdev->state_sem);
+	battery_chg_queue_xm_work(bcdev);
+
 	return 0;
 error:
 	down_write(&bcdev->state_sem);
@@ -2939,6 +3013,8 @@ error:
 	bcdev->initialized = false;
 	up_write(&bcdev->state_sem);
 
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_work_sync(&bcdev->pen_notifier_work);
 	pmic_glink_unregister_client(bcdev->client);
 	cancel_work_sync(&bcdev->usb_type_work);
 	cancel_work_sync(&bcdev->subsys_up_work);
@@ -2966,6 +3042,8 @@ static int battery_chg_remove(struct platform_device *pdev)
 	if (bcdev->notifier_cookie)
 		panel_event_notifier_unregister(bcdev->notifier_cookie);
 
+	cancel_delayed_work_sync(&bcdev->xm_prop_change_work);
+	cancel_work_sync(&bcdev->pen_notifier_work);
 	device_init_wakeup(bcdev->dev, false);
 	debugfs_remove_recursive(bcdev->debugfs_dir);
 	class_unregister(&bcdev->battery_class);

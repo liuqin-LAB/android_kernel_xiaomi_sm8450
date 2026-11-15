@@ -202,10 +202,8 @@ enum xm_property_id {
 	XM_PROP_INPUT_SUSPEND,
 	XM_PROP_FASTCHGMODE,
 	XM_PROP_NIGHT_CHARGING,
-#ifndef CONFIG_MI_CHARGER_M81
 	XM_PROP_BLANK_STATUS,
 	XM_PROP_SCREEN_CCTOG,
-#endif /* !CONFIG_MI_CHARGER_M81 */
 	XM_PROP_SOC_DECIMAL,
 	XM_PROP_SOC_DECIMAL_RATE,
 	XM_PROP_QUICK_CHARGE_TYPE,
@@ -564,9 +562,18 @@ struct psy_state {
 	u32			opcode_set;
 };
 
+extern const struct attribute_group xiaomi_battery_class_group;
+
+#ifdef CONFIG_MI_WIRELESS
+extern const struct attribute_group xiaomi_reverse_chg_group;
+extern const struct attribute_group xiaomi_pen_chg_group;
+#endif
+
 struct battery_chg_dev {
 	struct device			*dev;
 	struct class			battery_class;
+	/* Core, Xiaomi, optional reverse and pen groups, then NULL. */
+	const struct attribute_group	*class_groups[5];
 	struct pmic_glink_client	*client;
 	struct typec_role_class		*typec_class;
 	struct mutex			rw_lock;
@@ -596,6 +603,8 @@ struct battery_chg_dev {
 	bool				debug_battery_detected;
 	bool				wls_not_supported;
 	bool				wls_fw_update_reqd;
+	bool				wireless_reverse_charging;
+	bool				side_pen_charging;
 	bool				debug_work_en;
 	u32				wls_fw_version;
 	u16				wls_fw_crc;
@@ -606,7 +615,9 @@ struct battery_chg_dev {
 	u32				restrict_fcc_ua;
 	u32				last_fcc_ua;
 	u32				usb_icl_ua;
-	u32				reverse_chg_flag;
+	struct wakeup_source		*reverse_chg_ws;
+	struct mutex			reverse_chg_lock;
+	bool				reverse_chg_active;
 	u32				boost_mode;
 	u32				thermal_fcc_step;
 	u32				connector_type;
@@ -621,6 +632,8 @@ struct battery_chg_dev {
 	struct delayed_work		panel_sec_notify_register_work;
 	/* To track the driver initialization status */
 	bool				initialized;
+	bool				xm_events_ready;
+	int				pen_charge_connected;
 	u8				*digest;
 	u32				*ss_auth_data;
 	char				wls_debug_data[CHG_DEBUG_DATA_LEN];
